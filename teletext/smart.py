@@ -1,0 +1,676 @@
+"""Smart squash: context-aware selection of the best copy of every character.
+
+The standard squash keeps, for every byte position, the most common value among
+the duplicate copies of a subpage. This module keeps the whole vote instead and
+decides with more information:
+
+1. Weighted vote per position: copies with a parity error count much less.
+2. Template vote across pages: rows that repeat on many pages of a magazine
+   (logos, banners, frames, footers) are voted over all of them. This repairs
+   mosaic graphics and colour/control codes, which a dictionary cannot check.
+3. Word-level decoding (noisy channel): for every word, candidate spellings are
+   built from the per-position vote plus a confusion model learned from the
+   capture itself (e.g. e->i, I->J, M->U). Candidates are scored by
+   P(observations | word) x P(word), using word frequencies of the language.
+   Words split across lines with a hyphen are evaluated joined.
+4. Real-word errors that a spell checker cannot see (delli -> delle) are fixed
+   when the capture shows a systematic confusion and the alternative is far more
+   frequent.
+
+The same engine works on an already squashed stream (one copy per subpage):
+see the `teletext fix` command.
+"""
+
+import math
+import os
+import re
+from collections import Counter, defaultdict
+
+import numpy as np
+
+from .coding import parity_encode
+
+# --------------------------------------------------------------------------- charset
+
+NATIONAL = {
+    'it': {0x23: '£', 0x24: '$', 0x40: 'é', 0x5B: '°', 0x5C: 'ç', 0x5D: '→',
+           0x5E: '↑', 0x5F: '#', 0x60: 'ù', 0x7B: 'à', 0x7C: 'ò', 0x7D: 'è', 0x7E: 'ì'},
+    'en': {0x23: '£', 0x5B: '←', 0x5C: '½', 0x5D: '→', 0x5E: '↑', 0x5F: '#',
+           0x60: '—', 0x7B: '¼', 0x7C: '‖', 0x7D: '¾', 0x7E: '÷'},
+}
+
+LETTERS = {
+    'it': 'abcdefghijklmnopqrstuvwxyzàèéìòù',
+    'en': 'abcdefghijklmnopqrstuvwxyz',
+}
+
+ACCENTED = set('àèéìòùç')
+
+
+def parity_ok(b):
+    return bin(int(b)).count('1') % 2 == 1
+
+
+def ham7(a, b):
+    return bin((a ^ b) & 0x7f).count('1')
+
+
+# --------------------------------------------------------------------------- language
+
+def _load_hunspell(path):
+    words = set()
+    try:
+        with open(path, encoding='utf-8', errors='ignore') as f:
+            next(f, None)
+            for line in f:
+                w = line.split('/')[0].strip()
+                if w:
+                    words.add(w.lower())
+    except (FileNotFoundError, TypeError):
+        pass
+    return words
+
+
+def _load_tsv(path):
+    d = {}
+    if path and os.path.exists(path):
+        with open(path, encoding='utf-8') as f:
+            for line in f:
+                if line.startswith('#') or '\t' not in line:
+                    continue
+                k, v = line.rstrip('\n').split('\t')[:2]
+                if len(k) == len(v) and k != v:
+                    d[k] = v
+    return d
+
+
+DATA_DIR = os.path.join(os.path.dirname(__file__), 'smartdata')
+
+
+class Language(object):
+    """Word knowledge: frequency (wordfreq), hunspell word list, elision rules."""
+
+    ELISION = {
+        'it': {'l', 'd', 'c', 's', 'm', 't', 'v', 'n', 'un', 'dell', 'dall', 'all', 'nell', 'sull',
+               'coll', 'quest', 'quell', 'bell', 'sant', 'po', 'tutt', 'cos', 'com', 'dov', 'senz',
+               'anch', 'qual', 'buon', 'nessun', 'ciascun', 'alcun', 'mezz', 'quand', 'sott',
+               'grand', 'nient', 'trent', 'vent', 'quarant', 'cinquant', 'sessant', 'settant',
+               'ottant', 'novant', 'dev', 'gl', 'ch', 'tant', 'quant', 'altr', 'ciascun', 'neanch'},
+        'en': set(),
+    }
+    ACC_END = {
+        'it': {'piu', 'perche', 'citta', 'e', 'gia', 'cosi', 'pero', 'puo', 'societa', 'novita',
+               'attivita', 'universita', 'qualita', 'eta', 'tv', 'po', 'realta', 'verita', 'liberta',
+               'specialita', 'lunedi', 'martedi', 'mercoledi', 'giovedi', 'venerdi', 'benche',
+               'affinche', 'poiche', 'caffe', 'cioe', 'pieta', 'meta', 'sanita', 'comunita', 'identita'},
+        'en': set(),
+    }
+    # function words where a capture with systematic e->i reads a valid but wrong word
+    FUNC_EI = {
+        'it': {'li': 'le', 'ni': 'ne', 'alli': 'alle', 'delli': 'delle', 'dalli': 'dalle',
+               'nelli': 'nelle', 'sulli': 'sulle', 'dil': 'del', 'tri': 'tre', 'iro': 'ero',
+               'setti': 'sette', 'divi': 'devi', 'rite': 'rete'},
+        'en': {},
+    }
+
+    def __init__(self, lang='it', hunspell=None, extra_words=None):
+        try:
+            from wordfreq import zipf_frequency
+        except ModuleNotFoundError:
+            raise ModuleNotFoundError('smart squash needs wordfreq: pip install wordfreq', name='wordfreq')
+        self._zipf = zipf_frequency
+        self.lang = lang
+        if hunspell is None:
+            loc = {'it': 'it_IT', 'en': 'en_GB'}.get(lang, lang)
+            hunspell = f'/usr/share/hunspell/{loc}.dic'
+        self.hun = _load_hunspell(hunspell)
+        self.extra = set(w.lower() for w in (extra_words or []))
+        self.elision = self.ELISION.get(lang, set())
+        self.acc_end = self.ACC_END.get(lang, set())
+        self.func_ei = self.FUNC_EI.get(lang, {})
+        self._cache = {}
+
+    def zipf(self, w):
+        return self._zipf(w.lower(), self.lang)
+
+    def score(self, w):
+        w = w.lower()
+        s = self._cache.get(w)
+        if s is None:
+            if w in self.extra:
+                s = 4.0
+            else:
+                s = self._zipf(w, self.lang)
+                if self.lang != 'en':
+                    s = max(s, self._zipf(w, 'en') - 0.5)
+                if s < 1.0 and w in self.hun:
+                    s = 1.5
+            self._cache[w] = s
+        return s
+
+    def known(self, w):
+        if not all(c.isalpha() or c == "'" for c in w):
+            return False
+        if w.count("'") > 1:
+            return False
+        if "'" in w:
+            left, right = w.split("'")
+            l = left.lower()
+            if right == '':
+                return l in self.acc_end or (self.score(left) >= 2.5 and l.endswith(('ta', 'tu', 'che')))
+            if l not in self.elision:
+                return False
+            if len(l) == 1 and l not in ('l', 'd') and not (l == 'c' and right.lower()[:1] in 'èe'):
+                return False
+            if self.lang == 'it' and right[:1].lower() not in 'aeiouhàèéìòù':
+                return False
+            return len(right) >= 3 and self.score(right) >= 2.5
+        return self.score(w) >= 1.5 or (len(w) <= 2 and self.score(w) >= 3.0)
+
+    def word_score(self, w):
+        parts = [p for p in w.split("'") if p]
+        if not parts:
+            return 0.0
+        return sum(self.score(p) for p in parts) / len(parts)
+
+
+# --------------------------------------------------------------------------- cells
+
+class Cell(object):
+    """One character position: the copies that were read there."""
+    __slots__ = ('obs', 'votes', 'n')
+
+    def __init__(self, votes):
+        # votes: dict byte7 -> weight
+        self.votes = votes
+        self.n = sum(votes.values())
+        self.obs = max(votes.items(), key=lambda kv: kv[1])[0] if votes else 0x20
+
+    def share(self, c):
+        return self.votes.get(c, 0.0) / self.n if self.n else 0.0
+
+
+def vote_cells(arr, bad_weight=0.1):
+    """arr: (copies, 40) uint8 with parity. Returns list of 40 Cells."""
+    cells = []
+    for col in range(arr.shape[1]):
+        v = defaultdict(float)
+        for b in arr[:, col]:
+            v[int(b) & 0x7f] += 1.0 if parity_ok(b) else bad_weight
+        cells.append(Cell(dict(v)))
+    return cells
+
+
+# --------------------------------------------------------------------------- confusion model
+
+class ConfusionModel(object):
+    """P(read o | true c), learned from the capture, with a bit-distance prior."""
+
+    PRIOR = {1: 0.02, 2: 0.004, 3: 0.0005}
+
+    def __init__(self):
+        self.conf = Counter()
+        self.tot = Counter()
+
+    def learn(self, true, obs, n=1):
+        self.conf[(true, obs)] += n
+        self.tot[true] += n
+
+    def p(self, true, obs):
+        if true == obs:
+            return 0.95
+        learned = self.conf[(true, obs)] / (self.tot[true] + 20.0)
+        return learned + self.PRIOR.get(ham7(true, obs), 0.00005)
+
+    def lp_cell(self, true, cell, effective=2.0):
+        """log P(all copies of this cell | true char).
+
+        Copies are not independent (systematic errors repeat in every copy), so the
+        evidence is scaled to at most `effective` copies: the vote decides the
+        balance between readings, the dictionary can still overrule a unanimous one."""
+        scale = min(1.0, effective / cell.n) if cell.n else 1.0
+        return scale * sum(w * math.log(self.p(true, o)) for o, w in cell.votes.items())
+
+    def top(self, k=15):
+        return sorted(self.conf.items(), key=lambda kv: -kv[1])[:k]
+
+
+# --------------------------------------------------------------------------- engine
+
+EDGE = '.,;:"()!?-*/+°%'
+
+
+class Row(object):
+    """A display row of a subpage being corrected."""
+    def __init__(self, key, row, cells):
+        self.key = key        # (subpage index, row number)
+        self.row = row
+        self.cells = cells    # 40 Cells
+        self.chosen = [c.obs for c in cells]
+
+    def segments(self, national):
+        """Text segments (lists of column indices) outside mosaic graphics."""
+        segs, cur, graphics = [], [], False
+        for i, c7 in enumerate(self.chosen):
+            if c7 < 0x20:
+                if c7 <= 0x07:
+                    graphics = False
+                elif 0x10 <= c7 <= 0x17:
+                    graphics = True
+                if cur:
+                    segs.append(cur); cur = []
+                continue
+            if graphics and not (0x40 <= c7 <= 0x5F):
+                if cur:
+                    segs.append(cur); cur = []
+                continue
+            cur.append(i)
+        if cur:
+            segs.append(cur)
+        return segs
+
+
+class SmartEngine(object):
+
+    def __init__(self, lang='it', overrides=None, hunspell=None, report=None, verbose=False):
+        self.lang = Language(lang, hunspell)
+        self.national = NATIONAL.get(lang, {})
+        self.rev = {v: k for k, v in self.national.items()}
+        self.letters = set(LETTERS.get(lang, LETTERS['en']))
+        self.model = ConfusionModel()
+        ov = _load_tsv(os.path.join(DATA_DIR, f'overrides_{lang}.tsv'))
+        ov.update(_load_tsv(overrides))
+        self.overrides = ov
+        self.report = report
+        self.changes = []
+        self.verbose = verbose
+        up = [c for c in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ']
+        lo = [c for c in LETTERS.get(lang, LETTERS['en'])]
+        self.alph_up = up + ["'"]
+        self.alph_lo = lo + ["'"]
+
+    # ---- char helpers
+    def ch(self, c7):
+        if c7 in self.national:
+            return self.national[c7]
+        if c7 == 0x7f:
+            return '■'
+        return chr(c7)
+
+    def code(self, c):
+        if c in self.rev:
+            return self.rev[c]
+        return ord(c)
+
+    # ---- tokenisation
+    def words(self, row):
+        """Yield (text, [columns], trailing) for every token in the row's text segments.
+
+        Tokens are split on spaces and hyphens; `trailing` is '-' when the token is
+        followed by a hyphen that ends the row's text (word split across lines)."""
+        for seg in row.segments(self.national):
+            text = ''.join(self.ch(row.chosen[i]) for i in seg)
+            last = len(text.rstrip())
+            for m in re.finditer(r'[^\s-]+', text):
+                tok = m.group()
+                a, b = 0, len(tok)
+                while a < b and tok[a] in EDGE:
+                    if tok[a] == '.' and a + 1 < b and tok[a + 1].islower() and b - a >= 4:
+                        break
+                    a += 1
+                while b > a and tok[b - 1] in EDGE:
+                    b -= 1
+                if a < b:
+                    end = m.end()
+                    trail = '-' if end < len(text) and text[end] == '-' and end + 1 >= last else ''
+                    yield tok[a:b], seg[m.start() + a:m.start() + b], trail
+
+    def is_wordish(self, w):
+        if any(c.isdigit() for c in w):
+            return False
+        letters = sum(1 for c in w.lower() if c in self.letters)
+        odd = len(w) - letters - w.count("'")
+        if len(w) == 2:
+            return letters == 2
+        return len(w) >= 3 and odd <= 1 and letters >= len(w) * 0.7
+
+    # ---- template vote (graphics, colours, recurring rows)
+    def template_vote(self, rows, min_members=4, sim=0.85, share=0.75):
+        by = defaultdict(list)
+        for r in rows:
+            by[(r.key[0][0], r.row)].append(r)   # (magazine, row number)
+        fixed = 0
+        for (mag, rn), group in by.items():
+            if len(group) < min_members:
+                continue
+            arr = np.array([r.chosen for r in group], dtype=np.uint8)
+            nonsp = arr != 0x20
+            n = len(group)
+            assigned = np.zeros(n, dtype=bool)
+            for i in range(n):
+                if assigned[i] or nonsp[i].sum() < 8:
+                    continue
+                eq = (arr == arr[i]) & (nonsp | nonsp[i])
+                union = (nonsp | nonsp[i]).sum(axis=1)
+                s = eq.sum(axis=1) / np.maximum(union, 1)
+                members = np.where((s >= sim) & ~assigned)[0]
+                if len(members) < min_members:
+                    continue
+                assigned[members] = True
+                sub = arr[members]
+                for col in range(40):
+                    vals, counts = np.unique(sub[:, col], return_counts=True)
+                    k = counts.argmax()
+                    maj, frac = int(vals[k]), counts[k] / len(members)
+                    if frac < share:
+                        continue
+                    for mi in members:
+                        r = group[mi]
+                        if r.chosen[col] == maj:
+                            continue
+                        if chr(maj).isdigit() or chr(r.chosen[col]).isdigit():
+                            continue   # counters and dates legitimately differ
+                        before = r.chosen[col]
+                        r.chosen[col] = maj
+                        fixed += 1
+                        self.log(r, [col], self.ch(before) if before >= 0x20 else f'<{before:02x}>',
+                                 self.ch(maj) if maj >= 0x20 else f'<{maj:02x}>',
+                                 f'template x{len(members)}')
+        return fixed
+
+    # ---- word candidates
+    def candidates(self, word, cols, cellmap, maxsub=3):
+        letters = [x for x in word if x.isalpha() and x not in ACCENTED]
+        up = sum(x.isupper() for x in letters) > len(letters) / 2
+        alph = self.alph_up if up else self.alph_lo
+        w = list(word)
+        n = len(w)
+        cells = [cellmap(c) for c in cols]
+        base = [self.model.lp_cell(self.code(w[i]), cells[i]) for i in range(n)]
+        singles = []
+        res = {}
+        for i in range(n):
+            if w[i] == '.' and not (i + 1 < n and w[i + 1].islower() and (i == 0 or w[i - 1].islower())):
+                continue   # abbreviation: P.zza, C.so, V.le
+            options = set(alph)
+            for v in cells[i].votes:       # every value some copy actually read
+                if v >= 0x20:
+                    options.add(self.ch(v))
+            for c in options:
+                if c == w[i]:
+                    continue
+                if up and c.isalpha() and c.lower() == w[i].lower():
+                    continue
+                d = self.model.lp_cell(self.code(c), cells[i]) - base[i]
+                singles.append((d, i, c))
+                cand = w[:]; cand[i] = c
+                s = ''.join(cand)
+                if self.lang.known(s):
+                    res[s] = max(res.get(s, -1e9), d)
+        singles.sort(reverse=True)
+        if maxsub >= 2 and n >= 5:
+            top = singles[:60]
+            for a in range(len(top)):
+                for b in range(a + 1, len(top)):
+                    d1, i, c1 = top[a]; d2, j, c2 = top[b]
+                    if i == j:
+                        continue
+                    cand = w[:]; cand[i] = c1; cand[j] = c2
+                    s = ''.join(cand)
+                    if s not in res and self.lang.known(s):
+                        res[s] = d1 + d2
+        if maxsub >= 3 and n >= 8:
+            top = singles[:25]
+            for a in range(len(top)):
+                for b in range(a + 1, len(top)):
+                    for c3 in range(b + 1, len(top)):
+                        (d1, i, x1), (d2, j, x2), (d3, k, x3) = top[a], top[b], top[c3]
+                        if len({i, j, k}) < 3:
+                            continue
+                        cand = w[:]; cand[i] = x1; cand[j] = x2; cand[k] = x3
+                        s = ''.join(cand)
+                        if s not in res and self.lang.score(s) >= 3.0 and self.lang.known(s):
+                            res[s] = d1 + d2 + d3
+        return res
+
+    def decide(self, word, res):
+        if not res:
+            return None
+        ranked = sorted(((d + 1.2 * self.lang.word_score(s), s) for s, d in res.items()), reverse=True)
+        own = 1.2 * self.lang.word_score(word) if self.lang.known(word) else -1e9
+        best_score, best = ranked[0]
+        second = max(ranked[1][0] if len(ranked) > 1 else -1e9, own)
+        margin = best_score - second
+        nsub = sum(1 for a, b in zip(word, best) if a != b)
+        need = 2.0
+        if len(word) <= 4:
+            need = 3.0
+        if len(word) == 2:
+            if nsub != 1:
+                return None
+            i = next(k for k in range(2) if word[k] != best[k])
+            if self.model.conf[(self.code(best[i]), self.code(word[i]))] < 20:
+                return None
+        if nsub >= 2:
+            need = max(need, 3.0) if len(word) >= 7 else 99
+        if nsub >= 3:
+            need = max(need, 5.0)
+        if word[0].isupper() and any(c.islower() for c in word[1:]):
+            need += 1.0
+        if "'" in best and "'" not in word:
+            need += 0.5
+        if margin >= need:
+            # keep initial capital ("Messaggio")
+            if word[0].isupper() and best[0].islower() and sum(c.islower() for c in word[1:]) >= len(word[1:]) / 2:
+                best = best[0].upper() + best[1:]
+            return best, margin
+        return None
+
+    # ---- main
+    def log(self, row, cols, before, after, why):
+        self.changes.append((row.key, row.row, cols[0] if cols else -1, before, after, why))
+
+    def apply(self, row_of_col, cols, new):
+        for (r, c), ch in zip(row_of_col, new):
+            r.chosen[c] = self.code(ch)
+
+    def process(self, rows):
+        """rows: list of Row. Modifies row.chosen in place."""
+        self.template_vote(rows)
+
+        # collect words (joining hyphenated line breaks)
+        rows_by_page = defaultdict(dict)
+        for r in rows:
+            rows_by_page[r.key[0]][r.row] = r
+        items = []   # (word, [(row, col)])
+        for page, prow in rows_by_page.items():
+            carry = None
+            for rn in sorted(prow):
+                r = prow[rn]
+                toks = list(self.words(r))
+                for ti, (w, cols, trail) in enumerate(toks):
+                    pos = [(r, c) for c in cols]
+                    if carry is not None and ti == 0:
+                        cw, cpos = carry
+                        if w[:1].islower():
+                            items.append((cw + w, cpos + pos, len(cw)))
+                            carry = None
+                            continue
+                        items.append((cw, cpos, None))
+                        carry = None
+                    if ti == len(toks) - 1 and trail.startswith('-') and w[-1:].isalpha():
+                        carry = (w, pos)
+                        continue
+                    items.append((w, pos, None))
+                if carry is not None and (rn + 1) not in prow:
+                    items.append(carry + (None,)); carry = None
+            if carry is not None:
+                items.append(carry + (None,))
+
+        def ambiguous(pos):
+            return any(r.cells[c].share(r.chosen[c]) < 0.999 for r, c in pos)
+
+        # round 1: learn the confusion model from unambiguous single fixes
+        uniq = Counter(w for w, _, _ in items if self.is_wordish(w) and not self.lang.known(w))
+        first_pos = {}
+        for x, p, _ in items:
+            first_pos.setdefault(x, p)
+        for w, n in uniq.items():
+            if len(w) < 5:
+                continue
+            pos = first_pos[w]
+            res = self.candidates(w, pos, lambda rc: rc[0].cells[rc[1]], maxsub=1)
+            good = [s for s in res if self.lang.word_score(s) >= 2.5]
+            if len(good) == 1:
+                for o, t in zip(w, good[0]):
+                    if o != t:
+                        self.model.learn(self.code(t), self.code(o), n)
+
+        # round 2: decide every word
+        cache = {}
+        for w, pos, split in items:
+            new, why = None, None
+            if w in self.overrides:
+                new, why = self.overrides[w], 'manual'
+            elif ('.' in w[1:-1] or w.startswith('.')) and w.replace('.', '').isalpha():
+                up = sum(c.isupper() for c in w) > sum(c.islower() for c in w)
+                cand = w.replace('.', 'N' if up else 'n')
+                if self.lang.known(cand) and not self.lang.known(w):
+                    new, why = cand, 'dot=n'
+            if new is None and self.is_wordish(w):
+                known = self.lang.known(w)
+                if not known or ambiguous(pos):
+                    key = (w, tuple(tuple(sorted(r.cells[c].votes.items())) for r, c in pos)) if ambiguous(pos) else w
+                    if key not in cache:
+                        res = self.candidates(w, pos, lambda rc: rc[0].cells[rc[1]], maxsub=3)
+                        cache[key] = self.decide(w, res)
+                    d = cache[key]
+                    if d:
+                        new, why = d[0], f'{"vote+" if ambiguous(pos) else ""}dict {d[1]:.1f}'
+            if new is None and w in self.lang.func_ei:
+                new, why = self.lang.func_ei[w], 'e->i'
+            if new is None and w.isalpha() and w.islower() and len(w) >= 4 and 'i' in w \
+                    and self.model.conf[(self.code('e'), self.code('i'))] >= 20:
+                z0 = self.lang.score(w)
+                if z0 <= 3.5:
+                    best = None
+                    for i, c in enumerate(w):
+                        if c == 'i':
+                            alt = w[:i] + 'e' + w[i + 1:]
+                            za = self.lang.zipf(alt)
+                            if za - z0 >= 2.0 and za >= 3.0 and (best is None or za > best[0]):
+                                best = (za, alt)
+                    if best:
+                        new, why = best[1], 'e->i'
+            if new and new != w and len(new) == len(w):
+                before = w
+                self.apply(pos, None, new)
+                r0 = pos[0][0]
+                self.log(r0, [pos[0][1]], before, new, why + (' (hyphen)' if split else ''))
+        return self.changes
+
+    def write_report(self, path, addr_of):
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('page\trow\tcol\tbefore\tafter\treason\n')
+            for key, row, col, before, after, why in self.changes:
+                f.write(f'{addr_of(key)}\t{row}\t{col}\t{before}\t{after}\t{why}\n')
+
+
+# --------------------------------------------------------------------------- subpage glue
+
+def rows_from_subpage(sp_index, subpage, copies=None):
+    """Build Rows for rows 1..24 of a subpage. copies: list of Subpage duplicates."""
+    rows = []
+    srcs = copies if copies else [subpage]
+    key0 = (subpage.mrag.magazine, sp_index)
+    for rn in range(1, 25):
+        have = [s for s in srcs if s.has_packet(rn)]
+        if not have:
+            continue
+        arr = np.stack([s.packet(rn)[2:] for s in have]).astype(np.uint8)
+        rows.append(Row((key0, rn), rn, vote_cells(arr)))
+    return rows
+
+
+def write_back(subpage, rows):
+    for r in rows:
+        p = subpage.packet(r.row)
+        old = p[2:]
+        new = np.array([parity_encode(c) for c in r.chosen], dtype=np.uint8)
+        # keep original byte where the decision did not change the 7-bit value
+        same = (old & 0x7f) == (new & 0x7f)
+        new[same] = old[same]
+        p[2:] = new
+
+
+def smart_process(subpages, copies_list, lang='it', overrides=None, report=None, hunspell=None):
+    """Correct a list of squashed subpages in place. copies_list[i]: duplicates of subpages[i]."""
+    engine = SmartEngine(lang=lang, overrides=overrides, hunspell=hunspell)
+    rows_per = []
+    all_rows = []
+    for i, (sp, copies) in enumerate(zip(subpages, copies_list)):
+        rows = rows_from_subpage(i, sp, copies)
+        rows_per.append(rows)
+        all_rows.extend(rows)
+    engine.process(all_rows)
+    for sp, rows in zip(subpages, rows_per):
+        write_back(sp, rows)
+    if report:
+        engine.write_report(report, lambda key: subpages[key[0][1]].addr)
+    return engine
+
+
+# --------------------------------------------------------------------------- pipeline
+
+def squash_group(splist):
+    """Standard per-byte mode squash of one group of duplicates (same as pipeline.subpage_squash)."""
+    from scipy.stats.mstats import mode
+    from .subpage import Subpage
+    numbers = mode(np.stack([np.clip(sp.numbers, -100, -1) for sp in splist]), axis=0)[0][0].astype(np.int64)
+    s = Subpage(numbers=numbers)
+    for row in range(29):
+        if row in [26, 27, 28]:
+            for dc in range(16):
+                if s.has_packet(row, dc):
+                    packets = [sp.packet(row, dc) for sp in splist if sp.has_packet(row, dc)]
+                    arr = np.stack([p[3:] for p in packets])
+                    s.packet(row, dc)[:3] = packets[0][:3]
+                    if row == 27:
+                        s.packet(row, dc)[3:] = mode(arr, axis=0)[0][0].astype(np.uint8)
+                    else:
+                        t = arr.astype(np.uint32)
+                        t = t[:, 0::3] | (t[:, 1::3] << 8) | (t[:, 2::3] << 16)
+                        result = mode(t, axis=0)[0][0].astype(np.uint32)
+                        s.packet(row, dc)[3::3] = result & 0xff
+                        s.packet(row, dc)[4::3] = (result >> 8) & 0xff
+                        s.packet(row, dc)[5::3] = (result >> 16) & 0xff
+        else:
+            if s.has_packet(row):
+                packets = [sp.packet(row) for sp in splist if sp.has_packet(row)]
+                arr = np.stack([p[2:] for p in packets])
+                s.packet(row)[:2] = packets[0][:2]
+                s.packet(row)[2:] = mode(arr, axis=0)[0][0].astype(np.uint8)
+    return s
+
+
+def smart_subpage_squash(packet_lists, threshold=-1, min_duplicates=3, ignore_empty=False,
+                         lang='it', overrides=None, report=None):
+    """Squash keeping the whole vote, then pick every character in context.
+
+    All subpages are kept in memory: template voting and the confusion model use
+    the whole capture."""
+    from tqdm import tqdm
+    from .pipeline import subpage_group
+    groups = [g for g in tqdm(subpage_group(packet_lists, threshold, ignore_empty), unit=' Groups')
+              if len(g) >= min_duplicates]
+    squashed = [squash_group(g) for g in groups]
+    smart_process(squashed, groups, lang=lang, overrides=overrides, report=report)
+    yield from squashed
+
+
+def smart_fix(packet_lists, lang='it', overrides=None, report=None):
+    """Context-aware correction of an already squashed stream (one copy per subpage)."""
+    from .subpage import Subpage
+    subpages = [Subpage.from_packets(pl) for pl in packet_lists if len(pl) > 1]
+    smart_process(subpages, [None] * len(subpages), lang=lang, overrides=overrides, report=report)
+    yield from subpages

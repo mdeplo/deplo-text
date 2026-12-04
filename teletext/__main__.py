@@ -1,4 +1,4 @@
-from teletext.cli.teletext import teletext
+from teletext.cli.smart import teletext
 
 
 if __name__ == '__main__':

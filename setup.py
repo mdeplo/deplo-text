@@ -17,6 +17,7 @@ setup(
             'data/betamax/hamming.dat',
             'data/betamax/full.dat'
         ],
+        'teletext': ['smartdata/*.tsv'],
         'teletext.gui': [
             'decoder.qml',
             'editor.ui',
@@ -24,7 +25,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
-            'teletext = teletext.cli.teletext:teletext',
+            'teletext = teletext.cli.smart:teletext',
         ],
         'gui_scripts': [
             'ttviewer = teletext.gui.editor:main',
@@ -36,6 +37,7 @@ setup(
     ],
     extras_require={
         'spellcheck': ['pyenchant'],
+        'smart': ['wordfreq'],
         'CUDA': ['pycuda'],
         'OpenCL': ['pyopencl'],
         'viewer': ['PyOpenGL'],
