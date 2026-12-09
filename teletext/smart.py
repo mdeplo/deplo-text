@@ -699,16 +699,119 @@ def squash_group(splist):
     return s
 
 
+def _signature(sp):
+    return np.stack([np.array(sp.packet(r)[2:]) & 0x7f if sp.has_packet(r) else np.full(40, 0x20, np.uint8)
+                     for r in range(1, 25)])
+
+
+def _similarity(a, b):
+    """Share of equal characters over the positions where either page has text."""
+    used = (a != 0x20) | (b != 0x20)
+    n = used.sum()
+    return ((a == b) & used).sum() / n if n else 0.0
+
+
+def _text_quality(sp, lang, national):
+    """(known words, wordish tokens) of a subpage, to tell real pages from garbage."""
+    known = total = 0
+    for r in range(1, 25):
+        if not sp.has_packet(r):
+            continue
+        text = ''.join(national.get(int(c) & 0x7f, chr(int(c) & 0x7f)) if (int(c) & 0x7f) >= 0x20 else ' '
+                       for c in sp.packet(r)[2:])
+        for w in re.findall(r"[^\W\d_]{3,}", text):
+            total += 1
+            known += lang.known(w) or lang.known(w.lower())
+    return known, total
+
+
+def rescue_groups(groups, min_duplicates=3, merge_sim=0.8, small_sim=0.6, dup_sim=0.5, quality=0.4,
+                  min_words=4, lang='it'):
+    """Recover subpages seen fewer than min_duplicates times.
+
+    - merge: a small group whose content matches a big group of the same page (header
+      misread) is added to that group; small groups of the same page that match each
+      other are pooled;
+    - drop: ghost pages (hex page number, or content matching another page of the same
+      magazine: page number misread) and garbage;
+    - keep: the rest if enough of its words are real words. Kept groups still get the
+      word-level correction, like `teletext fix`."""
+    big = [list(g) for g in groups if len(g) >= min_duplicates]
+    small = [list(g) for g in groups if len(g) < min_duplicates]
+    page_of = lambda g: g[0].addr.split(':')[0].upper()
+    sig_of = lambda g: _signature(squash_group(g) if len(g) > 1 else g[0])
+    sigs = {i: sig_of(g) for i, g in enumerate(big)}
+    by_page, by_mag = defaultdict(list), defaultdict(list)
+    for i, g in enumerate(big):
+        by_page[page_of(g)].append(i)
+        by_mag[page_of(g)[0]].append(i)
+    stats = Counter()
+
+    # 1. merge into big groups of the same page
+    rest = []
+    for g in small:
+        s = sig_of(g)
+        sims = [(_similarity(s, sigs[i]), i) for i in by_page.get(page_of(g), [])]
+        best = max(sims) if sims else (0.0, None)
+        if best[0] >= merge_sim:
+            big[best[1]].extend(g)
+            stats['riattaccate'] += len(g)
+        else:
+            rest.append((g, s))
+
+    # 2. pool small groups of the same page that match each other
+    pooled = []
+    for g, s in rest:
+        for q in pooled:
+            if page_of(q[0]) == page_of(g) and _similarity(s, q[1]) >= small_sim:
+                q[0].extend(g)
+                break
+        else:
+            pooled.append([g, s])
+
+    # 3. drop ghosts and garbage, keep the rest
+    L = Language(lang)
+    national = NATIONAL.get(lang, {})
+    kept = []
+    for g, s in pooled:
+        p = page_of(g)
+        if not p.isdigit():
+            stats['scartate (pagina esadecimale)'] += len(g)
+            continue
+        if len(g) >= min_duplicates:
+            kept.append(g)
+            stats['riunite tra loro'] += len(g)
+            continue
+        ghost = max((_similarity(s, sigs[i]) for i in by_mag.get(p[0], [])), default=0.0)
+        if ghost >= dup_sim:
+            stats['scartate (copia di altra pagina)'] += len(g)
+            continue
+        k, t = _text_quality(squash_group(g) if len(g) > 1 else g[0], L, national)
+        if t >= min_words and k / t >= quality:
+            kept.append(g)
+            stats['salvate'] += len(g)
+        else:
+            stats['scartate (testo non valido)'] += len(g)
+    return big + kept, stats
+
+
 def smart_subpage_squash(packet_lists, threshold=-1, min_duplicates=3, ignore_empty=False,
-                         lang='it', overrides=None, report=None):
+                         lang='it', overrides=None, report=None, rescue=True):
     """Squash keeping the whole vote, then pick every character in context.
 
     All subpages are kept in memory: template voting and the confusion model use
-    the whole capture."""
+    the whole capture. With rescue, subpages seen fewer than min_duplicates times
+    are merged into their page or kept when their text looks valid."""
+    import sys
     from tqdm import tqdm
     from .pipeline import subpage_group
-    groups = [g for g in tqdm(subpage_group(packet_lists, threshold, ignore_empty), unit=' Groups')
-              if len(g) >= min_duplicates]
+    groups = list(tqdm(subpage_group(packet_lists, threshold, ignore_empty), unit=' Groups'))
+    if rescue:
+        groups, stats = rescue_groups(groups, min_duplicates, lang=lang)
+        stats['sottopagine in uscita'] = len(groups)
+        print('rescue: ' + ', '.join(f'{k} {v}' for k, v in stats.items()), file=sys.stderr)
+    else:
+        groups = [g for g in groups if len(g) >= min_duplicates]
     squashed = [squash_group(g) for g in groups]
     smart_process(squashed, groups, lang=lang, overrides=overrides, report=report)
     yield from squashed

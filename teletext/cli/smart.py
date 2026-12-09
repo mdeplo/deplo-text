@@ -22,10 +22,11 @@ from teletext.cli.teletext import teletext
 @click.option('-l', '--lang', default='it', show_default=True, help='Language for --smart (it, en).')
 @click.option('--overrides', type=click.Path(dir_okay=False), default=None, help='TSV of manual corrections (read<TAB>correct, same length) for --smart.')
 @click.option('--report', type=click.Path(dir_okay=False, writable=True), default=None, help='Write a TSV report of every --smart correction.')
+@click.option('--rescue/--no-rescue', default=True, show_default=True, help='With --smart: merge subpages seen fewer than -d times into their page, keep them if their text looks valid.')
 @packetwriter
 @paginated(always=True)
 @packetreader()
-def squash(packets, min_duplicates, threshold, pages, subpages, ignore_empty, smart, lang, overrides, report):
+def squash(packets, min_duplicates, threshold, pages, subpages, ignore_empty, smart, lang, overrides, report, rescue):
 
     """Reduce errors in t42 stream by using frequency analysis."""
 
@@ -35,7 +36,7 @@ def squash(packets, min_duplicates, threshold, pages, subpages, ignore_empty, sm
         from teletext.smart import smart_subpage_squash
         squashed = smart_subpage_squash(
             packet_lists, min_duplicates=min_duplicates, ignore_empty=ignore_empty,
-            threshold=threshold, lang=lang, overrides=overrides, report=report
+            threshold=threshold, lang=lang, overrides=overrides, report=report, rescue=rescue
         )
     else:
         squashed = pipeline.subpage_squash(

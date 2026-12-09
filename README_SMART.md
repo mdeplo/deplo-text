@@ -33,7 +33,13 @@ così il fork si riallinea facilmente con ali1234.
 5. **Errori su parole vere** (`delli`→`delle`, `li`→`le`) se la cattura mostra la confusione
    `e→i` in modo sistematico.
 6. **Punto al posto di `n`** (`a.che`→`anche`), senza toccare le abbreviazioni (`P.zza`, `C.so`, `V.le`).
-7. **Correzioni manuali**: `teletext/smartdata/overrides_it.tsv` più un file tuo con `--overrides`.
+7. **Recupero delle sottopagine viste meno di `-d` volte** (`--rescue`, attivo di default con
+   `--smart`): riattaccate alla loro pagina se il contenuto coincide (intestazione letta male),
+   riunite tra loro se sono copie isolate della stessa pagina, scartate se fantasma (numero di
+   pagina esadecimale, o contenuto uguale a un'altra pagina del magazine) o illeggibili,
+   tenute se almeno il 40% delle parole è valido. Sulla registrazione di prova: da 484 a 634
+   sottopagine, 16 numeri di pagina in più.
+8. **Correzioni manuali**: `teletext/smartdata/overrides_it.tsv` più un file tuo con `--overrides`.
 
 Ogni modifica finisce nel report TSV (`--report`), con il motivo
 (`template xN`, `dict`, `vote+dict`, `manual`, `e->i`, `dot=n`, `(hyphen)`).
@@ -91,5 +97,5 @@ Poi squash con solo 3 o 5 copie per pagina:
 - Nomi propri in maiuscolo possono essere "corretti" verso una parola comune (FASTLINE→FASTLANE).
 - Ambiguità morfologiche senza contesto di frase (`tutti`/`tutte`, `che`/`chi`) restano.
 - Numeri, orari e orologio dell'header non sono ancora toccati.
-- Le sottopagine con 1-2 copie (molte, su nastri rumorosi) vengono scartate come nello
-  squash standard (`-d 3`): sono in parte gruppi fantasma da intestazioni lette male.
+- Le pagine recuperate con `--rescue` hanno spesso una sola copia: sono incomplete e con
+  più errori (resta solo la correzione a dizionario). Per escluderle: `--no-rescue`.
