@@ -15,7 +15,12 @@ così il fork si riallinea facilmente con ali1234.
 
 ### Come decide `--smart`
 
-1. **Voto pesato per posizione**: le copie con errore di parità contano un decimo.
+1. **Voto per posizione con modello imparato dalle copie**: dove le copie concordano a
+   maggioranza (≥60%) il programma impara quali caratteri il nastro scambia e con che frequenza
+   (es. spazio→`@`, `e`→`j`, `r`→`t`). Le posizioni incerte (pareggi, 1-1-1) si decidono con
+   questo modello più la frequenza dei caratteri, anche per spazi, colori e mosaici.
+   Le copie con errore di parità contano un decimo (con vhs-decode di solito non ce ne sono:
+   il deconvolutore produce sempre caratteri con parità valida).
 2. **Voto tra pagine** (grafica e colori): le righe che si ripetono su molte pagine dello
    stesso magazine (loghi, bande, cornici, footer) vengono votate su tutte. Corregge mosaici e
    codici di controllo, dove un dizionario non serve. Cifre escluse (contatori e date cambiano).
@@ -68,9 +73,23 @@ Risultato su una cattura reale di 514 sottopagine, 5 copie, 94.475 posizioni con
 | squash standard | 839 | 0 |
 | squash --smart | 451 (−46%) | 467, in gran parte correzioni di errori già presenti nel file di partenza |
 
+### Su una registrazione reale (leave-copies-out)
+
+Registrazione VHS del 09/12/2026, 977 gruppi di sottopagine. Riferimento: consenso dello
+squash di tutte le copie, sulle 215 sottopagine con almeno 8 copie (174.771 posizioni).
+Poi squash con solo 3 o 5 copie per pagina:
+
+| copie | | errori totali | sulle lettere |
+|---|---|---|---|
+| 3 | standard | 7,05% | 12,03% |
+| 3 | `--smart` | **4,46%** (−37%) | **7,06%** (−41%) |
+| 5 | standard | 3,19% | 5,37% |
+| 5 | `--smart` | **1,97%** (−38%) | **2,55%** (−53%) |
+
 ## Limiti noti / da affinare con catture grezze vere
 
 - Nomi propri in maiuscolo possono essere "corretti" verso una parola comune (FASTLINE→FASTLANE).
 - Ambiguità morfologiche senza contesto di frase (`tutti`/`tutte`, `che`/`chi`) restano.
 - Numeri, orari e orologio dell'header non sono ancora toccati.
-- I parametri (soglie, pesi) sono tarati su dati simulati: vanno rivisti sulle catture grezze.
+- Le sottopagine con 1-2 copie (molte, su nastri rumorosi) vengono scartate come nello
+  squash standard (`-d 3`): sono in parte gruppi fantasma da intestazioni lette male.

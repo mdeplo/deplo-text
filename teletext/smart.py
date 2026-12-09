@@ -272,7 +272,11 @@ class Row(object):
 
 class SmartEngine(object):
 
-    def __init__(self, lang='it', overrides=None, hunspell=None, report=None, verbose=False):
+    def __init__(self, lang='it', overrides=None, hunspell=None, report=None, verbose=False,
+                 template=True, cellvote=True, words=True):
+        self.use_template = template
+        self.use_cellvote = cellvote
+        self.use_words = words
         self.lang = Language(lang, hunspell)
         self.national = NATIONAL.get(lang, {})
         self.rev = {v: k for k, v in self.national.items()}
@@ -378,6 +382,41 @@ class SmartEngine(object):
                                  f'template x{len(members)}')
         return fixed
 
+    # ---- learn the confusion model from the copies themselves
+    def learn_from_copies(self, rows, min_copies=3, majority=0.6):
+        n = 0
+        for r in rows:
+            for cell in r.cells:
+                if cell.n < min_copies:
+                    continue
+                top, w = max(cell.votes.items(), key=lambda kv: kv[1])
+                if w / cell.n < majority:
+                    continue
+                for o, wo in cell.votes.items():
+                    if o != top:
+                        self.model.learn(top, o, wo)
+                        n += wo
+                self.model.tot[top] += w
+        return n
+
+    # ---- decide uncertain cells with the learned model (spaces, colours, mosaics too)
+    def decide_cells(self, rows, majority=0.6):
+        changed = 0
+        for r in rows:
+            for col, cell in enumerate(r.cells):
+                if len(cell.votes) < 2:
+                    continue
+                top, w = max(cell.votes.items(), key=lambda kv: kv[1])
+                if w / cell.n >= majority:
+                    continue
+                T = sum(self.model.tot.values()) or 1
+                best = max(cell.votes, key=lambda c: (
+                    math.log((self.model.tot[c] + 1) / T) + self.model.lp_cell(c, cell, effective=cell.n), -c))
+                if best != r.chosen[col]:
+                    r.chosen[col] = best
+                    changed += 1
+        return changed
+
     # ---- word candidates
     def candidates(self, word, cols, cellmap, maxsub=3):
         letters = [x for x in word if x.isalpha() and x not in ACCENTED]
@@ -440,7 +479,7 @@ class SmartEngine(object):
         own = 1.2 * self.lang.word_score(word) if self.lang.known(word) else -1e9
         best_score, best = ranked[0]
         second = max(ranked[1][0] if len(ranked) > 1 else -1e9, own)
-        margin = best_score - second
+        margin = min(best_score - second, 99.0)
         nsub = sum(1 for a, b in zip(word, best) if a != b)
         need = 2.0
         if len(word) <= 4:
@@ -476,7 +515,12 @@ class SmartEngine(object):
 
     def process(self, rows):
         """rows: list of Row. Modifies row.chosen in place."""
-        self.template_vote(rows)
+        if self.use_cellvote and self.learn_from_copies(rows):
+            self.decide_cells(rows)
+        if self.use_template:
+            self.template_vote(rows)
+        if not self.use_words:
+            return self.changes
 
         # collect words (joining hyphenated line breaks)
         rows_by_page = defaultdict(dict)
@@ -530,14 +574,16 @@ class SmartEngine(object):
         cache = {}
         for w, pos, split in items:
             new, why = None, None
-            if w in self.overrides:
+            if len(w) >= 2 and set(w) == {self.ch(0x40)}:
+                new, why = ' ' * len(w), 'space'   # spaces read as 0x40 (é in Italian)
+            elif w in self.overrides:
                 new, why = self.overrides[w], 'manual'
             elif ('.' in w[1:-1] or w.startswith('.')) and w.replace('.', '').isalpha():
                 up = sum(c.isupper() for c in w) > sum(c.islower() for c in w)
                 cand = w.replace('.', 'N' if up else 'n')
                 if self.lang.known(cand) and not self.lang.known(w):
                     new, why = cand, 'dot=n'
-            if new is None and self.is_wordish(w):
+            if new is None and self.use_words and self.is_wordish(w):
                 known = self.lang.known(w)
                 if not known or ambiguous(pos):
                     key = (w, tuple(tuple(sorted(r.cells[c].votes.items())) for r, c in pos)) if ambiguous(pos) else w
@@ -603,9 +649,9 @@ def write_back(subpage, rows):
         p[2:] = new
 
 
-def smart_process(subpages, copies_list, lang='it', overrides=None, report=None, hunspell=None):
+def smart_process(subpages, copies_list, lang='it', overrides=None, report=None, hunspell=None, **flags):
     """Correct a list of squashed subpages in place. copies_list[i]: duplicates of subpages[i]."""
-    engine = SmartEngine(lang=lang, overrides=overrides, hunspell=hunspell)
+    engine = SmartEngine(lang=lang, overrides=overrides, hunspell=hunspell, **flags)
     rows_per = []
     all_rows = []
     for i, (sp, copies) in enumerate(zip(subpages, copies_list)):
