@@ -115,10 +115,13 @@ class Language(object):
 
     def __init__(self, lang='it', hunspell=None, extra_words=None):
         try:
-            from wordfreq import zipf_frequency
+            from wordfreq import get_frequency_dict
         except ModuleNotFoundError:
             raise ModuleNotFoundError('smart squash needs wordfreq: pip install wordfreq', name='wordfreq')
-        self._zipf = zipf_frequency
+        # Whole vocabularies loaded once: candidate checks become dict lookups instead of
+        # wordfreq calls (thousands of candidates per word on bad tapes).
+        self._freq = get_frequency_dict(lang, 'best')
+        self._freq_en = get_frequency_dict('en', 'best') if lang != 'en' else {}
         self.lang = lang
         if hunspell is None:
             loc = {'it': 'it_IT', 'en': 'en_GB'}.get(lang, lang)
@@ -128,24 +131,28 @@ class Language(object):
         self.elision = self.ELISION.get(lang, set())
         self.acc_end = self.ACC_END.get(lang, set())
         self.func_ei = self.FUNC_EI.get(lang, {})
-        self._cache = {}
+
+    @staticmethod
+    def _z(freq):
+        return math.log10(freq * 1e9) if freq > 0 else 0.0
 
     def zipf(self, w):
-        return self._zipf(w.lower(), self.lang)
+        return self._z(self._freq.get(w.lower(), 0.0))
 
     def score(self, w):
+        # No cache: with the vocabularies in memory this is two dict lookups, and caching
+        # every candidate spelling (millions on bad tapes) used several GB of RAM.
         w = w.lower()
-        s = self._cache.get(w)
-        if s is None:
-            if w in self.extra:
-                s = 4.0
-            else:
-                s = self._zipf(w, self.lang)
-                if self.lang != 'en':
-                    s = max(s, self._zipf(w, 'en') - 0.5)
-                if s < 1.0 and w in self.hun:
-                    s = 1.5
-            self._cache[w] = s
+        if w in self.extra:
+            return 4.0
+        f = self._freq.get(w, 0.0)
+        s = math.log10(f * 1e9) if f > 0 else 0.0
+        if self._freq_en:
+            fe = self._freq_en.get(w, 0.0)
+            if fe > 0:
+                s = max(s, math.log10(fe * 1e9) - 0.5)
+        if s < 1.0 and w in self.hun:
+            s = 1.5
         return s
 
     def known(self, w):
@@ -593,11 +600,12 @@ class SmartEngine(object):
             if new is None and self.use_words and self.is_wordish(w):
                 known = self.lang.known(w)
                 if not known or ambiguous(pos):
-                    key = (w, tuple(tuple(sorted(r.cells[c].votes.items())) for r, c in pos)) if ambiguous(pos) else w
-                    if key not in cache:
-                        res = self.candidates(w, pos, lambda rc: rc[0].cells[rc[1]], maxsub=3)
-                        cache[key] = self.decide(w, res)
-                    d = cache[key]
+                    if ambiguous(pos):      # copies disagree: the votes make every case unique
+                        d = self.decide(w, self.candidates(w, pos, lambda rc: rc[0].cells[rc[1]], maxsub=3))
+                    else:
+                        if w not in cache:
+                            cache[w] = self.decide(w, self.candidates(w, pos, lambda rc: rc[0].cells[rc[1]], maxsub=3))
+                        d = cache[w]
                     if d:
                         new, why = d[0], f'{"vote+" if ambiguous(pos) else ""}dict {d[1]:.1f}'
             if new is None and w in self.lang.func_ei:
@@ -663,6 +671,7 @@ def smart_process(subpages, copies_list, lang='it', overrides=None, report=None,
     all_rows = []
     for i, (sp, copies) in enumerate(zip(subpages, copies_list)):
         rows = rows_from_subpage(i, sp, copies)
+        copies_list[i] = None   # the votes are in the rows now: free the copies
         rows_per.append(rows)
         all_rows.extend(rows)
     engine.process(all_rows)
