@@ -424,6 +424,31 @@ class SmartEngine(object):
                     changed += 1
         return changed
 
+    # ---- fixed header text (service name, date): votes over thousands of headers
+    def correct_template(self, votes):
+        """votes: list of 32 dicts byte->count. Returns 32 chosen bytes.
+
+        Per column: maximum likelihood with the learned confusion model (a majority can
+        be wrong on bad tapes: E read as J more often than not); then words are checked
+        against the dictionary like any text."""
+        T = sum(self.model.tot.values()) or 1
+        cells = [Cell(dict(v)) if v else Cell({0x20: 1.0}) for v in votes]
+        chosen = []
+        for cell in cells:
+            best = max(cell.votes, key=lambda c: (
+                math.log((self.model.tot[c] + 1) / T) + self.model.lp_cell(c, cell, effective=10), -c))
+            chosen.append(best)
+        row = Row((('hdr', 0), 0), 0, cells)
+        row.chosen = chosen
+        for w, cols, _ in self.words(row):
+            if self.is_wordish(w) and not self.lang.known(w):
+                d = self.decide(w, self.candidates(w, [(row, c) for c in cols],
+                                                   lambda rc: rc[0].cells[rc[1]], maxsub=3))
+                if d:
+                    for c, ch in zip(cols, d[0]):
+                        row.chosen[c] = self.code(ch)
+        return np.array(row.chosen, dtype=np.uint8)
+
     # ---- word candidates
     def candidates(self, word, cols, cellmap, maxsub=3):
         letters = [x for x in word if x.isalpha() and x not in ACCENTED]
@@ -763,17 +788,23 @@ def rescue_groups(groups, min_duplicates=3, merge_sim=0.8, small_sim=0.6, dup_si
         by_mag[page_of(g)[0]].append(i)
     stats = Counter()
 
-    # 1. merge into big groups of the same page
+    # 1. merge into the big group with the same content: same page (header misread) or
+    #    another page (page number misread). Compared with every big group at once.
+    bigsig = np.stack([sigs[i] for i in range(len(big))]) if big else np.zeros((0, 24, 40), np.uint8)
+    bigpage = [page_of(g) for g in big]
     rest = []
     for g in small:
         s = sig_of(g)
-        sims = [(_similarity(s, sigs[i]), i) for i in by_page.get(page_of(g), [])]
-        best = max(sims) if sims else (0.0, None)
-        if best[0] >= merge_sim:
-            big[best[1]].extend(g)
-            stats['riattaccate'] += len(g)
-        else:
-            rest.append((g, s))
+        if len(big):
+            used = (bigsig != 0x20) | (s != 0x20)
+            sims = ((bigsig == s) & used).sum(axis=(1, 2)) / np.maximum(used.sum(axis=(1, 2)), 1)
+            j = int(sims.argmax())
+            if sims[j] >= merge_sim:
+                big[j].extend(g)
+                key = 'riattaccate' if bigpage[j] == page_of(g) else 'riassegnate (numero di pagina sbagliato)'
+                stats[key] += len(g)
+                continue
+        rest.append((g, s))
 
     # 2. pool small groups of the same page that match each other
     pooled = []
@@ -812,7 +843,8 @@ def rescue_groups(groups, min_duplicates=3, merge_sim=0.8, small_sim=0.6, dup_si
 
 
 def smart_subpage_squash(packet_lists, threshold=-1, min_duplicates=3, ignore_empty=False,
-                         lang='it', overrides=None, report=None, rescue=True):
+                         lang='it', overrides=None, report=None, rescue=True, headers=True,
+                         segments=None):
     """Squash keeping the whole vote, then pick every character in context.
 
     All subpages are kept in memory: template voting and the confusion model use
@@ -822,6 +854,7 @@ def smart_subpage_squash(packet_lists, threshold=-1, min_duplicates=3, ignore_em
     from tqdm import tqdm
     from .pipeline import subpage_group
     groups = list(tqdm(subpage_group(packet_lists, threshold, ignore_empty), unit=' Groups'))
+    all_groups = list(groups) if headers else None   # every header copy, filler pages included
     if rescue:
         groups, stats = rescue_groups(groups, min_duplicates, lang=lang)
         stats['sottopagine in uscita'] = len(groups)
@@ -829,7 +862,20 @@ def smart_subpage_squash(packet_lists, threshold=-1, min_duplicates=3, ignore_em
     else:
         groups = [g for g in groups if len(g) >= min_duplicates]
     squashed = [squash_group(g) for g in groups]
-    smart_process(squashed, groups, lang=lang, overrides=overrides, report=report)
+    if not headers:
+        smart_process(squashed, groups, lang=lang, overrides=overrides, report=report)
+        yield from squashed
+        return
+    from .smartheader import HeaderModel
+    hdr = HeaderModel(all_groups)
+    pre = hdr.prepare(groups)            # header votes per page, before the copies are freed
+    del all_groups
+    engine = smart_process(squashed, groups, lang=lang, overrides=overrides, report=report)
+    hdr.fix_templates(engine)
+    hdr.apply(squashed, pre)
+    print(hdr.summary(), file=sys.stderr)
+    if segments:
+        hdr.write_segments(segments)
     yield from squashed
 
 

@@ -9,7 +9,7 @@ così il fork si riallinea facilmente con ali1234.
 
 | Comando | Cosa fa |
 |---|---|
-| `teletext squash --smart` | squash che conserva tutti i voti e sceglie ogni carattere in base al contesto |
+| `teletext squash --smart` | squash che conserva tutti i voti e sceglie ogni carattere in base al contesto, ricostruisce le intestazioni e trova i tagli della registrazione |
 | `teletext fix` | stessa correzione su un `.t42` già squashato (una copia per pagina) |
 | `teletext html --localcodepage ita` | set nazionale italiano (à è é ì ò ù ° £ ç) nelle pagine HTML |
 
@@ -39,7 +39,27 @@ così il fork si riallinea facilmente con ali1234.
    pagina esadecimale, o contenuto uguale a un'altra pagina del magazine) o illeggibili,
    tenute se almeno il 40% delle parole è valido. Sulla registrazione di prova: da 484 a 634
    sottopagine, 16 numeri di pagina in più.
-8. **Correzioni manuali**: `teletext/smartdata/overrides_it.tsv` più un file tuo con `--overrides`.
+8. **Intestazioni** (`--headers`, attivo di default): il formato non è presunto, viene
+   imparato dai dati perché ogni canale lo scrive a modo suo:
+   - l'**orologio** si cerca in ogni posizione e forma (`HH:MM:SS`, `HH:MM`, `HHMMSS`, qualsiasi
+     separatore) e si tiene quella coerente con lo scorrere del flusso (pacchetti al secondo
+     stimati dai dati: 800 con `deconvolve --keep-empty` su PAL);
+   - la registrazione viene divisa in **segmenti continui**: un salto dell'orologio è una pausa
+     o un taglio del nastro, o un cambio di canale. I gruppi di letture creati dagli errori
+     sistematici sulle cifre (13 letto 23 = +10 h) si riconoscono perché si sovrappongono nel
+     tempo a un segmento vero;
+   - le colonne uguali su tutte le pagine di un segmento (nome del servizio, data) sono votate
+     su tutte le intestazioni e corrette con il modello degli errori e il dizionario
+     (TELJVIDEO → TELEVIDEO);
+   - il numero di pagina, se il canale lo scrive (rilevato per segmento), viene dal codice
+     Hamming; le altre colonne sono votate tra le copie della pagina;
+   - l'ora di ogni pagina è quella dell'**ultima ricezione completa** (ultima copia con tutte
+     le righe), calcolata dalla posizione nel flusso;
+   - se le copie di una pagina non hanno il formato del segmento (altro canale), la sua
+     intestazione resta solo votata.
+   Con `--segments FILE` si ottiene il TSV dei segmenti (ora di inizio e fine, salto dal
+   precedente).
+9. **Correzioni manuali**: `teletext/smartdata/overrides_it.tsv` più un file tuo con `--overrides`.
 
 Ogni modifica finisce nel report TSV (`--report`), con il motivo
 (`template xN`, `dict`, `vote+dict`, `manual`, `e->i`, `dot=n`, `(hyphen)`).
