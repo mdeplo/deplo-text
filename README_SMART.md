@@ -33,13 +33,19 @@ così il fork si riallinea facilmente con ali1234.
 5. **Errori su parole vere** (`delli`→`delle`, `li`→`le`) se la cattura mostra la confusione
    `e→i` in modo sistematico.
 6. **Punto al posto di `n`** (`a.che`→`anche`), senza toccare le abbreviazioni (`P.zza`, `C.so`, `V.le`).
-7. **Recupero delle sottopagine viste meno di `-d` volte** (`--rescue`, attivo di default con
+7. **Raggruppamento per contenuto** (`--regroup`, attivo di default): lo squash originale
+   raggruppa le copie per sottocodice, che sui nastri rovinati si legge male, e così mescola
+   sottopagine diverse (pagine a rotazione 1/8…8/8) o spezza la stessa in più gruppi. Le copie
+   di ogni pagina vengono invece raggruppate per somiglianza (solo sulle righe ricevute), con due
+   passate di riassegnazione e fusione dei gruppi quasi identici; poi ogni sottopagina riceve un
+   sottocodice unico (il più votato dalle sue copie, o il primo libero).
+8. **Recupero delle sottopagine viste meno di `-d` volte** (`--rescue`, attivo di default con
    `--smart`): riattaccate alla loro pagina se il contenuto coincide (intestazione letta male),
    riunite tra loro se sono copie isolate della stessa pagina, scartate se fantasma (numero di
    pagina esadecimale, o contenuto uguale a un'altra pagina del magazine) o illeggibili,
    tenute se almeno il 40% delle parole è valido. Sulla registrazione di prova: da 484 a 634
    sottopagine, 16 numeri di pagina in più.
-8. **Intestazioni** (`--headers`, attivo di default): il formato non è presunto, viene
+9. **Intestazioni** (`--headers`, attivo di default): il formato non è presunto, viene
    imparato dai dati perché ogni canale lo scrive a modo suo:
    - l'**orologio** si cerca in ogni posizione e forma (`HH:MM:SS`, `HH:MM`, `HHMMSS`, qualsiasi
      separatore) e si tiene quella coerente con lo scorrere del flusso (pacchetti al secondo
@@ -59,7 +65,7 @@ così il fork si riallinea facilmente con ali1234.
      intestazione resta solo votata.
    Con `--segments FILE` si ottiene il TSV dei segmenti (ora di inizio e fine, salto dal
    precedente).
-9. **Correzioni manuali**: `teletext/smartdata/overrides_it.tsv` più un file tuo con `--overrides`.
+10. **Correzioni manuali**: `teletext/smartdata/overrides_it.tsv` più un file tuo con `--overrides`.
 
 Ogni modifica finisce nel report TSV (`--report`), con il motivo
 (`template xN`, `dict`, `vote+dict`, `manual`, `e->i`, `dot=n`, `(hyphen)`).

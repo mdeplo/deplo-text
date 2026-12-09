@@ -766,6 +766,141 @@ def _text_quality(sp, lang, national):
     return known, total
 
 
+def _copy_sig(sp):
+    """Signature and received-rows mask of one copy."""
+    sig = _signature(sp)
+    rows = np.array([sp.has_packet(r) for r in range(1, 25)])
+    return sig, rows
+
+
+def _mode_sig(sigs, masks):
+    """Consensus of member signatures, per position, over the copies that received the row."""
+    a = np.stack(sigs)
+    m = np.stack(masks)
+    out = np.full((24, 40), 0x20, np.uint8)
+    rows_any = m.any(axis=0)
+    for r in np.where(rows_any)[0]:
+        sub = a[m[:, r], r, :]
+        for c in range(40):
+            out[r, c] = np.bincount(sub[:, c], minlength=128).argmax()
+    return out, rows_any
+
+
+def _sim_masked(sig, rows, cons, cons_rows):
+    use = rows & cons_rows
+    if not use.any():
+        return 0.0
+    a, b = sig[use], cons[use]
+    used = (a != 0x20) | (b != 0x20)
+    n = used.sum()
+    return float(((a == b) & used).sum() / n) if n else 0.0
+
+
+def regroup_by_content(groups, new_cluster=0.5, merge=0.8, passes=2):
+    """Group the copies of each page by content instead of by subcode.
+
+    On bad tapes the subcode is often misread: copies of one subpage end up in several
+    groups and different subpages (rotating pages such as 1/8 ... 8/8) end up in one.
+    For every decimal page: each copy joins the subpage it resembles most (rows it
+    received only), or starts a new one below `new_cluster`; reassigned for `passes`;
+    subpages whose consensus is nearly identical (>= merge) are merged.
+    Pages with hex numbers (filler, ghosts) keep the original grouping."""
+    by_page = defaultdict(list)
+    keep = []
+    for g in groups:
+        p = g[0].addr.split(':')[0].upper()
+        if p.isdigit():
+            by_page[p].extend(g)
+        else:
+            keep.append(g)
+    out = []
+    stats = Counter()
+    for p, copies in by_page.items():
+        copies.sort(key=lambda sp: sp.numbers[0])
+        cs = [_copy_sig(sp) for sp in copies]
+        has_text = [rows.any() and (sig[rows] != 0x20).any() for sig, rows in cs]
+        idx = [i for i, t in enumerate(has_text) if t]
+        empty = [copies[i] for i, t in enumerate(has_text) if not t]
+        clusters = []          # list of member index lists
+        cons = []              # (consensus, rows)
+        for i in idx:
+            sig, rows = cs[i]
+            sims = [_sim_masked(sig, rows, c, cr) for c, cr in cons]
+            j = int(np.argmax(sims)) if sims else -1
+            if j >= 0 and sims[j] >= new_cluster:
+                clusters[j].append(i)
+                cons[j] = _mode_sig([cs[k][0] for k in clusters[j]], [cs[k][1] for k in clusters[j]])
+            else:
+                clusters.append([i])
+                cons.append((sig.copy(), rows.copy()))
+        for _ in range(passes):
+            assign = defaultdict(list)
+            for i in idx:
+                sig, rows = cs[i]
+                sims = [_sim_masked(sig, rows, c, cr) for c, cr in cons]
+                assign[int(np.argmax(sims))].append(i)
+            clusters = [assign[k] for k in sorted(assign)]
+            cons = [_mode_sig([cs[k][0] for k in cl], [cs[k][1] for k in cl]) for cl in clusters]
+        # merge near-identical subpages (one subpage split by a misread subcode)
+        merged = True
+        while merged and len(clusters) > 1:
+            merged = False
+            for a in range(len(clusters)):
+                for b in range(a + 1, len(clusters)):
+                    if _sim_masked(cons[a][0], cons[a][1], cons[b][0], cons[b][1]) >= merge:
+                        clusters[a] += clusters[b]
+                        del clusters[b]
+                        cons[a] = _mode_sig([cs[k][0] for k in clusters[a]], [cs[k][1] for k in clusters[a]])
+                        del cons[b]
+                        merged = True
+                        stats['sottopagine fuse'] += 1
+                        break
+                if merged:
+                    break
+        for cl in clusters:
+            out.append([copies[i] for i in sorted(cl, key=lambda k: copies[k].numbers[0])])
+        if empty:
+            out.append(empty)
+        stats['pagine'] += 1
+    stats['gruppi prima'] = len(groups)
+    stats['gruppi dopo'] = len(out) + len(keep)
+    return out + keep, stats
+
+
+def assign_subcodes(squashed, groups):
+    """Unique subcodes per page after content regrouping.
+
+    Each subpage gets the subcode most voted by its copies; on a clash the subpage with
+    more copies keeps it and the other takes its next voted subcode, or the first free one."""
+    by_page = defaultdict(list)
+    for i, g in enumerate(groups):
+        votes = Counter(int(sp.header.subpage) for sp in g)
+        by_page[(squashed[i].mrag.magazine, squashed[i].header.page)].append((i, votes, len(g)))
+    changed = 0
+    for page, items in by_page.items():
+        if len(items) == 1:
+            continue
+        pairs = sorted(((n, size, i, sc) for i, votes, size in items for sc, n in votes.items()),
+                       key=lambda t: (-t[0], -t[1]))
+        taken, done = {}, {}
+        for n, size, i, sc in pairs:
+            if i in done or sc in taken:
+                continue
+            taken[sc] = i
+            done[i] = sc
+        free = (sc for sc in range(1, 0x3f7f) if sc not in taken)
+        for i, votes, size in items:
+            if i not in done:
+                sc = next(free)
+                taken[sc] = i
+                done[i] = sc
+        for i, sc in done.items():
+            if int(squashed[i].header.subpage) != sc:
+                squashed[i].header.subpage = sc
+                changed += 1
+    return changed
+
+
 def rescue_groups(groups, min_duplicates=3, merge_sim=0.8, small_sim=0.6, dup_sim=0.5, quality=0.4,
                   min_words=4, lang='it'):
     """Recover subpages seen fewer than min_duplicates times.
@@ -844,7 +979,7 @@ def rescue_groups(groups, min_duplicates=3, merge_sim=0.8, small_sim=0.6, dup_si
 
 def smart_subpage_squash(packet_lists, threshold=-1, min_duplicates=3, ignore_empty=False,
                          lang='it', overrides=None, report=None, rescue=True, headers=True,
-                         segments=None):
+                         segments=None, regroup=True):
     """Squash keeping the whole vote, then pick every character in context.
 
     All subpages are kept in memory: template voting and the confusion model use
@@ -855,6 +990,9 @@ def smart_subpage_squash(packet_lists, threshold=-1, min_duplicates=3, ignore_em
     from .pipeline import subpage_group
     groups = list(tqdm(subpage_group(packet_lists, threshold, ignore_empty), unit=' Groups'))
     all_groups = list(groups) if headers else None   # every header copy, filler pages included
+    if regroup:
+        groups, rstats = regroup_by_content(groups)
+        print('regroup: ' + ', '.join(f'{k} {v}' for k, v in rstats.items()), file=sys.stderr)
     if rescue:
         groups, stats = rescue_groups(groups, min_duplicates, lang=lang)
         stats['sottopagine in uscita'] = len(groups)
@@ -862,6 +1000,9 @@ def smart_subpage_squash(packet_lists, threshold=-1, min_duplicates=3, ignore_em
     else:
         groups = [g for g in groups if len(g) >= min_duplicates]
     squashed = [squash_group(g) for g in groups]
+    if regroup:
+        n = assign_subcodes(squashed, groups)
+        print(f'regroup: {n} sottocodici riassegnati per avere indirizzi unici', file=sys.stderr)
     if not headers:
         smart_process(squashed, groups, lang=lang, overrides=overrides, report=report)
         yield from squashed
