@@ -515,10 +515,17 @@ class SmartEngine(object):
 
     def process(self, rows):
         """rows: list of Row. Modifies row.chosen in place."""
+        import sys
+        from tqdm import tqdm
+        self._tqdm = lambda it, desc, total=None: tqdm(it, desc=desc, total=total, unit=' parole',
+                                                        file=sys.stderr, mininterval=1.0)
+        print(f'smart: {len(rows)} righe di testo', file=sys.stderr)
         if self.use_cellvote and self.learn_from_copies(rows):
-            self.decide_cells(rows)
+            n = self.decide_cells(rows)
+            print(f'smart: voto per cella, {n} caratteri decisi dal modello', file=sys.stderr)
         if self.use_template:
-            self.template_vote(rows)
+            n = self.template_vote(rows)
+            print(f'smart: voto tra pagine, {n} caratteri', file=sys.stderr)
         if not self.use_words:
             return self.changes
 
@@ -559,7 +566,7 @@ class SmartEngine(object):
         first_pos = {}
         for x, p, _ in items:
             first_pos.setdefault(x, p)
-        for w, n in uniq.items():
+        for w, n in self._tqdm(uniq.items(), 'smart: modello errori', len(uniq)):
             if len(w) < 5:
                 continue
             pos = first_pos[w]
@@ -572,7 +579,7 @@ class SmartEngine(object):
 
         # round 2: decide every word
         cache = {}
-        for w, pos, split in items:
+        for w, pos, split in self._tqdm(items, 'smart: correzione parole'):
             new, why = None, None
             if len(w) >= 2 and set(w) == {self.ch(0x40)}:
                 new, why = ' ' * len(w), 'space'   # spaces read as 0x40 (é in Italian)
